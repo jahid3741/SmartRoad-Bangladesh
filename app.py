@@ -19,7 +19,7 @@ import folium
 import matplotlib.pyplot as plt
 import pandas as pd
 import streamlit as st
-from PIL import Image
+from PIL import ExifTags, Image
 from streamlit_folium import st_folium
 
 from models import (
@@ -62,6 +62,71 @@ PRIORITY_BADGE_COLORS = {
     "Medium": ("#EF6C00", "#FFF3E0"),
     "Low": ("#2E7D32", "#E8F5E9"),
 }
+
+PROBLEM_DESCRIPTION_MAP: Dict[str, str] = {
+    "Major Damage": "Severe road damage (large potholes, deep cracks, or broken asphalt) — urgent repair needed.",
+    "Manhole": "Open, sunken, or protruding manhole cover — immediate safety hazard for vehicles & pedestrians.",
+    "Minor Damage": "Minor surface cracks, small potholes, or rough asphalt patch — schedule routine maintenance.",
+    "Speed Breaker": "Speed breaker / road hump detected — verify paint markings and warning signs.",
+    "Normal Road": "Normal / good road surface with no visible damage — no repair required.",
+}
+
+
+def _dms_to_decimal(dms, ref: str) -> Optional[float]:
+    """Convert EXIF GPS (deg, min, sec) tuple to signed decimal degrees."""
+    try:
+        vals = [float(x.numerator) / float(x.denominator) if hasattr(x, "numerator") else float(x) for x in dms]
+        if len(vals) != 3:
+            return None
+        deg, mins, secs = vals
+        dec = deg + mins / 60.0 + secs / 3600.0
+        if ref in ("S", "W"):
+            dec = -dec
+        return round(dec, 6)
+    except Exception:
+        return None
+
+
+def extract_exif_gps(pil_image: Image.Image) -> Optional[Tuple[float, float]]:
+    """Extract (latitude, longitude) from photo EXIF GPSInfo if present."""
+    try:
+        exif = pil_image.getexif()
+        if not exif:
+            return None
+        gps_ifd = None
+        for tag_id, value in exif.items():
+            tag_name = ExifTags.TAGS.get(tag_id, tag_id)
+            if tag_name == "GPSInfo":
+                gps_ifd = exif.get_ifd(tag_id) if hasattr(exif, "get_ifd") else value
+                break
+        if not gps_ifd:
+            return None
+        gps_data = {ExifTags.GPSTAGS.get(k, k): v for k, v in gps_ifd.items()}
+        lat_dms = gps_data.get("GPSLatitude")
+        lat_ref = gps_data.get("GPSLatitudeRef", "N")
+        lon_dms = gps_data.get("GPSLongitude")
+        lon_ref = gps_data.get("GPSLongitudeRef", "E")
+        if not lat_dms or not lon_dms:
+            return None
+        lat = _dms_to_decimal(lat_dms, str(lat_ref))
+        lon = _dms_to_decimal(lon_dms, str(lon_ref))
+        if lat is not None and lon is not None and -90.0 <= lat <= 90.0 and -180.0 <= lon <= 180.0:
+            return lat, lon
+    except Exception:
+        return None
+    return None
+
+
+def build_location_picker_map(lat: float, lon: float, label: str = "Selected Road Location") -> folium.Map:
+    """Create a focused Folium map showing the current GPS pin (click anywhere to move it)."""
+    m = folium.Map(location=[lat, lon], zoom_start=14, tiles="OpenStreetMap", control_scale=True)
+    folium.Marker(
+        location=[lat, lon],
+        tooltip=f"{label}: {lat:.6f}, {lon:.6f}",
+        popup=f"<b>{html.escape(label)}</b><br/>Lat: {lat:.6f}<br/>Lon: {lon:.6f}",
+        icon=folium.Icon(color="red", icon="info-sign"),
+    ).add_to(m)
+    return m
 
 
 # ---------------------------------------------------------------------------
@@ -262,6 +327,9 @@ def render_prediction_card(title: str, result: Dict[str, object]) -> None:
     c2.metric("Confidence", f"{confidence:.2f}%")
     c3.metric("Inference (CPU)", f"{infer_ms:.1f} ms")
     render_priority_badge(priority)
+    problem_desc = PROBLEM_DESCRIPTION_MAP.get(pred_class, "")
+    if problem_desc:
+        st.info(f"**Main Road Problem:** {problem_desc}")
     if isinstance(probs, dict):
         render_probability_chart(probs, f"{title} — Class Probabilities")
 
@@ -299,6 +367,7 @@ def build_reports_map(df: pd.DataFrame) -> folium.Map:
             <div style="font-weight:700; font-size:14px; margin-bottom:4px;">
                 Report #{int(row['report_id'])} — {html.escape(cls)}
             </div>
+            <div><b>Main Problem:</b> {html.escape(PROBLEM_DESCRIPTION_MAP.get(cls, cls))}</div>
             <div><b>Priority:</b> {html.escape(priority)}</div>
             <div><b>Confidence:</b> {conf:.1f}% ({html.escape(str(row['model_used']))})</div>
             <div><b>Report Count:</b> {count}</div>
@@ -437,9 +506,35 @@ def main() -> None:
                 type=["jpg", "jpeg", "png", "webp"],
             )
             image: Optional[Image.Image] = None
+            exif_gps: Optional[Tuple[float, float]] = None
             if uploaded_file is not None:
-                image = Image.open(uploaded_file).convert("RGB")
+                raw_img = Image.open(uploaded_file)
+                exif_gps = extract_exif_gps(raw_img)
+                image = raw_img.convert("RGB")
                 st.image(image, caption="Uploaded Road Image", use_container_width=True)
+
+                file_sig = f"{uploaded_file.name}_{uploaded_file.size}"
+                if st.session_state.get("last_uploaded_sig") != file_sig:
+                    st.session_state["last_uploaded_sig"] = file_sig
+                    if exif_gps is not None:
+                        st.session_state["picked_lat"] = exif_gps[0]
+                        st.session_state["picked_lon"] = exif_gps[1]
+                        st.session_state["gps_source"] = "Photo EXIF GPS"
+                    else:
+                        st.session_state.setdefault("picked_lat", 23.810300)
+                        st.session_state.setdefault("picked_lon", 90.412500)
+                        st.session_state["gps_source"] = "Manual / Map Pin"
+
+                if exif_gps is not None:
+                    st.success(
+                        f"GPS found in photo EXIF: **{exif_gps[0]:.6f}, {exif_gps[1]:.6f}** "
+                        "(auto-filled below)."
+                    )
+                else:
+                    st.caption(
+                        "No GPS tag found in this image file. Click on the map below or enter "
+                        "Latitude & Longitude manually."
+                    )
 
         predictions: Dict[str, Dict[str, object]] = {}
         with right_col:
@@ -501,7 +596,7 @@ def main() -> None:
                     render_prediction_card(model_label, res)
 
         st.divider()
-        st.subheader("3. Submit Location-Based Report (20 m GPS Clustering)")
+        st.subheader("3. GPS Placement & Submit Road Report (20 m Clustering)")
 
         default_model = (
             "Attention CNN (ResNet18+SE)"
@@ -519,11 +614,43 @@ def main() -> None:
             else 0.0
         )
 
+        st.session_state.setdefault("picked_lat", 23.810300)
+        st.session_state.setdefault("picked_lon", 90.412500)
+        st.session_state.setdefault("gps_source", "Default (Dhaka)")
+
+        st.caption(
+            f"Current GPS source: **{st.session_state['gps_source']}** — "
+            "click anywhere on the map below to move the pin, or type coordinates directly."
+        )
+        picker_map = build_location_picker_map(
+            float(st.session_state["picked_lat"]),
+            float(st.session_state["picked_lon"]),
+            label=f"Detected: {default_class}",
+        )
+        map_click = st_folium(
+            picker_map,
+            width=None,
+            height=280,
+            key="gps_picker_map",
+            returned_objects=["last_clicked"],
+        )
+        if map_click and map_click.get("last_clicked"):
+            clicked_lat = round(float(map_click["last_clicked"]["lat"]), 6)
+            clicked_lon = round(float(map_click["last_clicked"]["lng"]), 6)
+            if (
+                clicked_lat != st.session_state["picked_lat"]
+                or clicked_lon != st.session_state["picked_lon"]
+            ):
+                st.session_state["picked_lat"] = clicked_lat
+                st.session_state["picked_lon"] = clicked_lon
+                st.session_state["gps_source"] = "Map Click"
+                st.rerun()
+
         with st.form("report_form", clear_on_submit=False):
             f1, f2, f3 = st.columns(3)
             with f1:
                 report_class = st.selectbox(
-                    "Road Condition Class",
+                    "Road Condition Class (Main Problem)",
                     options=CLASS_NAMES,
                     index=CLASS_NAMES.index(default_class),
                 )
@@ -532,19 +659,21 @@ def main() -> None:
                     "Latitude",
                     min_value=-90.0,
                     max_value=90.0,
-                    value=23.810300,
+                    value=float(st.session_state["picked_lat"]),
                     format="%.6f",
-                    help="Default is Dhaka (23.810300). Example Sylhet: 24.894900",
+                    help="Auto-filled from photo EXIF or map click. Example Dhaka: 23.810300",
                 )
             with f3:
                 longitude = st.number_input(
                     "Longitude",
                     min_value=-180.0,
                     max_value=180.0,
-                    value=90.412500,
+                    value=float(st.session_state["picked_lon"]),
                     format="%.6f",
-                    help="Default is Dhaka (90.412500). Example Sylhet: 91.868700",
+                    help="Auto-filled from photo EXIF or map click. Example Dhaka: 90.412500",
                 )
+
+            st.caption(f"Selected Problem Summary: **{PROBLEM_DESCRIPTION_MAP.get(report_class, report_class)}**")
 
             location_name = st.text_input(
                 "Location / Road Name (optional)",
