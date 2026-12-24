@@ -1,0 +1,3 @@
+Model,Images,Accuracy,Macro Precision,Macro Recall,Macro F1,Weighted Precision,Weighted Recall,Weighted F1,Model Size (MB),Avg Inference (ms/img),Device
+RoadANN (Baseline),957,0.6123,0.6093,0.6349,0.6171,0.6114,0.6123,0.6064,24.65,0.046,cuda
+RoadAttentionCNN (ResNet18+SE),957,0.907,0.9242,0.9221,0.9231,0.9073,0.907,0.9071,42.89,0.898,cuda

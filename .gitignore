@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
+~$*
+database/reports.csv
+data/new_test_images/*/*.jpg
+data/new_test_images/*/*.jpeg
+data/new_test_images/*/*.png
